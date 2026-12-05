@@ -12,6 +12,11 @@
 #include <zephyr/logging/log.h>
 #include <zmk/battery.h>
 #include <zmk/events/activity_state_changed.h>
+#include <zmk/workqueue.h>
+
+#if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
+#include <hal/nrf_power.h>
+#endif
 
 #if defined(CONFIG_BT)
 #include <zephyr/bluetooth/bluetooth.h>
@@ -41,6 +46,14 @@ static bool led_state = false;
 // Current state tracking
 static bool is_showing_battery_level = false; // Flag to track battery level display
 static bool suspended = false;                // Track suspended state
+
+#if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
+// External power state, read straight from the nRF POWER peripheral.
+static bool usb_powered = false;
+static struct k_work_delayable usb_poll_work;
+static struct k_work_delayable usb_unplug_work;
+#endif
+
 #if defined(CONFIG_BT)
 static bool is_advertising = false;
 static bool is_connected = false;
@@ -90,16 +103,41 @@ static void start_advertising_indicator(void) {
         return;
     }
 
+#if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
+    // External power takes over the LED: no advertising blinks while charging.
+    if (usb_powered) {
+        return;
+    }
+#endif
+
     is_advertising = true;
     blink_count = 0; // Reset counter
     k_work_schedule(&status_led_timer, K_NO_WAIT);
 }
 #endif // CONFIG_BT
 
-static void blink_n_times(uint8_t n) {
+/**
+ * Run the battery-level indication (1-3 blinks by state of charge).
+ *
+ * resume_advertising is false when the sequence is triggered by unplugging:
+ * the keyboard is then on battery power and the LED must go dark afterwards
+ * instead of falling back to the advertising blink.
+ */
+static void blink_battery_level(bool resume_advertising) {
+    int batt_lvl = zmk_battery_state_of_charge();
+    uint8_t blinks;
+
+    if (batt_lvl > 70) {
+        blinks = 3;
+    } else if (batt_lvl > 30) {
+        blinks = 2;
+    } else {
+        blinks = 1;
+    }
+
     is_showing_battery_level = true;
 
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < blinks; i++) {
         status_led_on();
         k_sleep(K_MSEC(CONFIG_ZMK_STATUS_LED_BATTERY_BLINK_MS));
         status_led_off();
@@ -108,13 +146,15 @@ static void blink_n_times(uint8_t n) {
 
     is_showing_battery_level = false;
 
+    if (resume_advertising) {
 #if defined(CONFIG_BT)
-    // Start advertising indicator if needed after battery display is complete
-    if (!is_connected && CONFIG_ZMK_STATUS_LED_ADVERTISING) {
-        k_sleep(K_MSEC(CONFIG_ZMK_STATUS_LED_ADVERTISING_INTERVAL_MS));
-        start_advertising_indicator();
-    }
+        // Start advertising indicator if needed after battery display is complete
+        if (!is_connected && CONFIG_ZMK_STATUS_LED_ADVERTISING) {
+            k_sleep(K_MSEC(CONFIG_ZMK_STATUS_LED_ADVERTISING_INTERVAL_MS));
+            start_advertising_indicator();
+        }
 #endif
+    }
 }
 
 #if defined(CONFIG_BT)
@@ -129,6 +169,14 @@ static void status_led_work_handler(struct k_work *work) {
     if (is_showing_battery_level || suspended) {
         return;
     }
+
+#if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
+    // While externally powered the LED is held solid by the VBUS poller, so
+    // leave the advertising loop parked instead of re-arming it.
+    if (usb_powered) {
+        return;
+    }
+#endif
 
     if (is_advertising && CONFIG_ZMK_STATUS_LED_ADVERTISING) {
         /* A missing BLE connection does not imply advertising while the
@@ -193,20 +241,57 @@ static void status_led_work_handler(struct k_work *work) {
 
 static void show_battery_level(void) {
 #if defined(CONFIG_ZMK_STATUS_LED_BATTERY_LEVEL) && defined(CONFIG_ZMK_BATTERY_REPORTING)
-    int batt_lvl = zmk_battery_state_of_charge();
-    uint8_t blinks = 1;
-
-    if (batt_lvl > 70) {
-        blinks = 3;
-    } else if (batt_lvl > 30) {
-        blinks = 2;
-    } else {
-        blinks = 1;
-    }
-
-    blink_n_times(blinks);
+    blink_battery_level(true);
 #endif
 }
+
+#if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
+static bool usb_power_present(void) {
+    return nrf_power_usbregstatus_vbusdet_get(NRF_POWER);
+}
+
+// After VBUS disappears the LED is dark. Sample the battery once VDDH has
+// fallen back to the cell voltage, report it, then stay off.
+//
+// Runs on the low-priority queue because the battery indication sleeps.
+static void usb_unplug_work_handler(struct k_work *work) {
+    if (usb_powered) {
+        // Power came back before the settle delay elapsed; nothing to do.
+        return;
+    }
+
+    LOG_INF("External power removed, reporting battery level");
+    blink_battery_level(false);
+    status_led_off();
+}
+
+static void usb_poll_work_handler(struct k_work *work) {
+    bool present = usb_power_present();
+
+    if (present != usb_powered) {
+        usb_powered = present;
+
+        if (present) {
+            LOG_INF("External power detected, holding LED on");
+            k_work_cancel_delayable(&usb_unplug_work);
+#if defined(CONFIG_BT)
+            k_work_cancel_delayable(&status_led_timer);
+            is_advertising = false;
+            is_connected = false;
+#endif
+            status_led_on();
+        } else {
+            // Cut the LED immediately so it is obviously off while the
+            // battery indication waits for VDDH to settle.
+            status_led_off();
+            k_work_schedule_for_queue(zmk_workqueue_lowprio_work_q(), &usb_unplug_work,
+                                      K_MSEC(CONFIG_ZMK_STATUS_LED_USB_SETTLE_MS));
+        }
+    }
+
+    k_work_schedule(&usb_poll_work, K_MSEC(CONFIG_ZMK_STATUS_LED_USB_POLL_MS));
+}
+#endif // CONFIG_ZMK_STATUS_LED_USB_POWER
 
 #if defined(CONFIG_BT)
 static void show_connected(void) {
@@ -215,6 +300,13 @@ static void show_connected(void) {
     if (is_showing_battery_level) {
         return;
     }
+
+#if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
+    // The LED is held solid while charging; do not flash it off.
+    if (usb_powered) {
+        return;
+    }
+#endif
 
     status_led_on();
     k_sleep(K_MSEC(CONFIG_ZMK_STATUS_LED_CONNECTED_MS));
@@ -281,6 +373,20 @@ static void status_led_init_work_handler(struct k_work *work) {
 
     // Wait a bit for battery reading to stabilize
     k_sleep(K_MSEC(500));
+
+#if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
+    // Sample VBUS once so the very first power-up does not look like an
+    // unplug event. If we boot on external power the LED simply stays on.
+    usb_powered = usb_power_present();
+    k_work_schedule(&usb_poll_work, K_MSEC(CONFIG_ZMK_STATUS_LED_USB_POLL_MS));
+
+    if (usb_powered) {
+        LOG_INF("Booting on external power, holding LED on");
+        status_led_on();
+        LOG_INF("Status LED initialization completed");
+        return;
+    }
+#endif
 
     // Show battery level at startup
     show_battery_level();
@@ -353,6 +459,11 @@ static int status_led_init(void) {
     }
 
     LOG_INF("GPIO LED configured successfully: port %s, pin %d", led_gpio.port->name, led_gpio.pin);
+
+#if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
+    k_work_init_delayable(&usb_poll_work, usb_poll_work_handler);
+    k_work_init_delayable(&usb_unplug_work, usb_unplug_work_handler);
+#endif
 
     // Initialize and schedule the delayed work
     k_work_init_delayable(&status_led_init_work, status_led_init_work_handler);

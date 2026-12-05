@@ -65,4 +65,40 @@ config ZMK_STATUS_LED_BATTERY_PAUSE_MS
     help
       Duration of pause between blinks in milliseconds for battery level indication.
 
+config ZMK_STATUS_LED_USB_POWER
+    bool "Hold LED solid while USB power is present"
+    depends on HAS_HW_NRF_POWER
+    select ZMK_LOW_PRIORITY_WORK_QUEUE
+    default y
+    help
+      Read VBUS directly from the nRF POWER peripheral. While external power
+      is present the LED stays lit; when power is removed the LED runs a
+      battery-level blink sequence and then goes dark.
+
+      This reads the POWER->USBREGSTATUS register instead of the ZMK USB
+      stack, so it also works on split peripherals where CONFIG_ZMK_USB is
+      disabled and a charger-only cable never enumerates.
+
+config ZMK_STATUS_LED_USB_POLL_MS
+    int "VBUS poll interval in ms"
+    default 250
+    depends on ZMK_STATUS_LED_USB_POWER
+    help
+      How often the nRF POWER VBUS detect bit is sampled. The nRF52 USB
+      peripheral has no VBUS interrupt wired up by default, so the register
+      is polled. 250 ms is short enough to feel instant and cheap enough to
+      be irrelevant for power consumption.
+
+config ZMK_STATUS_LED_USB_SETTLE_MS
+    int "Settle delay after USB power removal in ms"
+    default 1500
+    depends on ZMK_STATUS_LED_USB_POWER
+    help
+      Delay between detecting VBUS loss and sampling the battery.
+
+      On boards that mux VDDH from VBUS (e.g. nice!nano), the ADC reads
+      roughly 100% while charging, so the battery must be sampled only after
+      VDDH has fallen back to the cell voltage. Otherwise the post-unplug
+      battery report is wrong.
+
 endif # ZMK_STATUS_LED
