@@ -90,6 +90,33 @@ The module shows battery level at startup with the following patterns:
 - **Medium Battery** (31-70%): Blinks 2 times
 - **High Battery** (71-100%): Blinks 3 times
 
+## USB Power Indication
+
+Enabled by default on nRF52 boards (`ZMK_STATUS_LED_USB_POWER=y`). The LED
+reflects external power:
+
+- **Powered**: LED stays lit, with no advertising blinks or connected flash
+  interrupting it.
+- **Power removed**: LED goes dark, then after a short settle delay runs the
+  battery-level blink sequence once and stays off.
+
+The VBUS state is read straight from the nRF POWER peripheral
+(`POWER->USBREGSTATUS`), not from the ZMK USB stack. This matters on split
+peripherals, where `CONFIG_ZMK_USB` is off and a charger-only cable never
+enumerates, so `zmk_usb_is_powered()` would always report false.
+
+The settle delay (`ZMK_STATUS_LED_USB_SETTLE_MS`, default 1500 ms) exists
+because boards that mux VDDH from VBUS (e.g. nice!nano) make the ADC read
+roughly 100% while charging; the battery is sampled only after VDDH falls
+back to the cell voltage.
+
+### Note on charge completion
+
+There is no charge-complete signal available to the firmware, so the LED
+cannot react to "fully charged". The indicator only distinguishes external
+power present vs absent. On nice!nano the charger's `STAT` pin drives the
+onboard orange LED directly and is not routed to the MCU.
+
 ## Troubleshooting
 
 If your LED isn't working:
