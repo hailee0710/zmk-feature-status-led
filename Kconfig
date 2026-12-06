@@ -68,6 +68,7 @@ config ZMK_STATUS_LED_BATTERY_PAUSE_MS
 config ZMK_STATUS_LED_BREATHING
     bool "Breathing effect instead of hard blinks"
     depends on LED
+    select ZMK_LOW_PRIORITY_WORK_QUEUE
     default y
     help
       Drive the LED through the LED driver's brightness API and ramp it with

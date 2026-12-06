@@ -136,6 +136,10 @@ static int status_led_off(void) {
 }
 
 #if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+// Runs on the low-priority queue, the same one as the unplug handler. Both
+// drive the LED and touch led_state, so keeping them on one thread avoids a
+// race between the breathing ramp and the "report battery after unplug"
+// sequence.
 static void breath_work_handler(struct k_work *work) {
     if (!breathing || suspended) {
         return;
@@ -149,7 +153,8 @@ static void breath_work_handler(struct k_work *work) {
     }
 
     breath_pos_q16 = (breath_pos_q16 + BREATH_STEP_Q16) % ((uint32_t)BREATH_ENTRIES << 16);
-    k_work_schedule(&breath_work, K_MSEC(BREATH_STEP_MS));
+    k_work_schedule_for_queue(zmk_workqueue_lowprio_work_q(), &breath_work,
+                              K_MSEC(BREATH_STEP_MS));
 }
 
 static void breath_start(void) {
@@ -159,7 +164,7 @@ static void breath_start(void) {
 
     breathing = true;
     breath_pos_q16 = 0;
-    k_work_schedule(&breath_work, K_NO_WAIT);
+    k_work_schedule_for_queue(zmk_workqueue_lowprio_work_q(), &breath_work, K_NO_WAIT);
 }
 
 static void breath_stop(void) {
