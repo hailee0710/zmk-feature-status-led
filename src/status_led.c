@@ -55,9 +55,15 @@ static bool suspended = false;                // Track suspended state
 // Cosine-shaped ramp: slow at both ends, smooth in the middle. Breathing on
 // the LED driver's 0-100% brightness makes this look like a slow pulse
 // instead of the hard on/off of a blink.
+//
+// 64 steps rather than a coarse table: with a 2500 ms cycle each step is
+// ~39 ms, so the ramp is smooth. Hitting the LED with jumps of ~6% every
+// 78 ms reads as visible stepping.
 static const uint8_t breath_table[] = {
-    0,  1,  4,  8,  15, 22, 31, 40, 50, 60, 69, 78, 85, 92, 96, 99,
-    100, 99, 96, 92, 85, 78, 69, 60, 50, 40, 31, 22, 15, 8,  4,  1,
+    0,  0,  1,  2,  4,  6,  8,  11, 15, 18, 22, 26, 31, 35, 40, 45,
+    50, 55, 60, 65, 69, 74, 78, 82, 85, 89, 92, 94, 96, 98, 99, 100,
+    100, 100, 99, 98, 96, 94, 92, 89, 85, 82, 78, 74, 69, 65, 60, 55,
+    50, 45, 40, 35, 31, 26, 22, 18, 15, 11, 8,  6,  4,  2,  1,  0,
 };
 #define BREATH_STEPS ARRAY_SIZE(breath_table)
 #define BREATH_STEP_MS (CONFIG_ZMK_STATUS_LED_BREATH_PERIOD_MS / BREATH_STEPS + 1)
