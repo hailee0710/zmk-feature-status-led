@@ -5,11 +5,11 @@
  */
 
 #include <zephyr/device.h>
-#include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/led.h>
 #include <zephyr/init.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/util.h>
 #include <zmk/battery.h>
 #include <zmk/events/activity_state_changed.h>
 #include <zmk/workqueue.h>
@@ -52,24 +52,35 @@ static bool is_showing_battery_level = false; // Flag to track battery level dis
 static bool suspended = false;                // Track suspended state
 
 #if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
-// Cosine-shaped ramp: slow at both ends, smooth in the middle. Breathing on
-// the LED driver's 0-100% brightness makes this look like a slow pulse
-// instead of the hard on/off of a blink.
-//
-// 64 steps rather than a coarse table: with a 2500 ms cycle each step is
-// ~39 ms, so the ramp is smooth. Hitting the LED with jumps of ~6% every
-// 78 ms reads as visible stepping.
+// Cosine table with 128 entries, max step 3%. The update rate is fixed
+// (BREATH_STEP_MS), and the table is walked faster or slower to fit the
+// requested period, so a longer cycle does not mean longer-held steps.
 static const uint8_t breath_table[] = {
-    0,  0,  1,  2,  4,  6,  8,  11, 15, 18, 22, 26, 31, 35, 40, 45,
-    50, 55, 60, 65, 69, 74, 78, 82, 85, 89, 92, 94, 96, 98, 99, 100,
-    100, 100, 99, 98, 96, 94, 92, 89, 85, 82, 78, 74, 69, 65, 60, 55,
-    50, 45, 40, 35, 31, 26, 22, 18, 15, 11, 8,  6,  4,  2,  1,  0,
+      0,   0,   0,   1,   1,   1,   2,   3,   4,   5,   6,   7,   8,  10,  11,  13,
+     15,  16,  18,  20,  22,  24,  26,  29,  31,  33,  35,  38,  40,  43,  45,  48,
+     50,  52,  55,  57,  60,  62,  65,  67,  69,  71,  74,  76,  78,  80,  82,  84,
+     85,  87,  89,  90,  92,  93,  94,  95,  96,  97,  98,  99,  99,  99, 100, 100,
+    100, 100, 100,  99,  99,  99,  98,  97,  96,  95,  94,  93,  92,  90,  89,  87,
+     85,  84,  82,  80,  78,  76,  74,  71,  69,  67,  65,  62,  60,  57,  55,  52,
+     50,  48,  45,  43,  40,  38,  35,  33,  31,  29,  26,  24,  22,  20,  18,  16,
+     15,  13,  11,  10,   8,   7,   6,   5,   4,   3,   2,   1,   1,   1,   0,   0,
 };
-#define BREATH_STEPS ARRAY_SIZE(breath_table)
-#define BREATH_STEP_MS (CONFIG_ZMK_STATUS_LED_BREATH_PERIOD_MS / BREATH_STEPS + 1)
+#define BREATH_ENTRIES ARRAY_SIZE(breath_table)
+
+// Fixed cadence, independent of the cycle length.
+#define BREATH_STEP_MS 25
+
+// Ticks in one cycle. Clamped to at least one so a period shorter than a
+// single tick still builds instead of dividing by zero.
+#define BREATH_TICKS MAX(1, (CONFIG_ZMK_STATUS_LED_BREATH_PERIOD_MS / BREATH_STEP_MS))
+
+// Number of table entries to advance per tick so the whole table spans the
+// configured period. 16.16 fixed point, so long periods step fractionally
+// instead of holding a coarse step for several ticks.
+#define BREATH_STEP_Q16 ((uint32_t)(((uint64_t)BREATH_ENTRIES << 16) / BREATH_TICKS))
 
 static struct k_work_delayable breath_work;
-static size_t breath_idx;
+static uint32_t breath_pos_q16;
 static bool breathing = false;
 #endif // CONFIG_ZMK_STATUS_LED_BREATHING
 
@@ -130,13 +141,14 @@ static void breath_work_handler(struct k_work *work) {
         return;
     }
 
-    uint8_t level = breath_table[breath_idx];
+    size_t idx = (breath_pos_q16 >> 16) % BREATH_ENTRIES;
+    uint8_t level = breath_table[idx];
     int ret = led_set_brightness(led_dev, LED_INDEX, level);
     if (ret == 0) {
         led_state = level > 0;
     }
 
-    breath_idx = (breath_idx + 1) % BREATH_STEPS;
+    breath_pos_q16 = (breath_pos_q16 + BREATH_STEP_Q16) % ((uint32_t)BREATH_ENTRIES << 16);
     k_work_schedule(&breath_work, K_MSEC(BREATH_STEP_MS));
 }
 
@@ -146,7 +158,7 @@ static void breath_start(void) {
     }
 
     breathing = true;
-    breath_idx = 0;
+    breath_pos_q16 = 0;
     k_work_schedule(&breath_work, K_NO_WAIT);
 }
 

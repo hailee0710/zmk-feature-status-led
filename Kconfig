@@ -81,11 +81,12 @@ config ZMK_STATUS_LED_BREATHING
 
 config ZMK_STATUS_LED_BREATH_PERIOD_MS
     int "Breathing cycle length in ms"
-    default 2500
+    default 4000
     depends on ZMK_STATUS_LED_BREATHING
     help
-      Duration of one full breath (off to full and back). Lower values pulse
-      faster.
+      Duration of one full breath (off to full and back). The default 4000 ms
+      is a calm pulse; lower values breathe faster. The step counter is scaled
+      from this value, so changing it does not change the ramp shape.
 
 config ZMK_STATUS_LED_USB_POWER
     bool "Indicate external power on the LED"
