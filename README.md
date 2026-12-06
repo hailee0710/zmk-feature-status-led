@@ -144,7 +144,7 @@ brightness control — put it in a `pwm-leds` node:
     status_leds {
         compatible = "pwm-leds";
         status_led: status_led {
-            pwms = <&pwm0 0 PWM_MSEC(20) PWM_POLARITY_NORMAL>;
+            pwms = <&pwm0 0 PWM_MSEC(10) PWM_POLARITY_NORMAL>;
         };
     };
 
@@ -158,6 +158,10 @@ brightness control — put it in a `pwm-leds` node:
 With plain `gpio-leds` the brightness calls are quantised to on/off, so the
 breathing collapses into visible flickering. Either move the LED to
 `pwm-leds`, or set `CONFIG_ZMK_STATUS_LED_BREATHING=n` to keep hard blinks.
+
+Use a PWM period of 10 ms (100 Hz) or shorter. At 20 ms (50 Hz) the carrier
+sits below the flicker fusion threshold and the LED visibly strobes instead
+of pulsing.
 
 PWM is safe to add alongside SPI peripherals on the nRF52840: PWM instances
 are not part of the shared-resource (PRS) table with SPIM0/SPIM1, so a
