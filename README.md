@@ -95,8 +95,8 @@ The module shows battery level at startup with the following patterns:
 Enabled by default on nRF52 boards (`ZMK_STATUS_LED_USB_POWER=y`). The LED
 reflects external power:
 
-- **Powered**: LED stays lit, with no advertising blinks or connected flash
-  interrupting it.
+- **Powered**: LED shows the power indication (breathing by default), with no
+  advertising blinks or connected flash interrupting it.
 - **Power removed**: LED goes dark, then after a short settle delay runs the
   battery-level blink sequence once and stays off.
 
@@ -110,7 +110,60 @@ because boards that mux VDDH from VBUS (e.g. nice!nano) make the ADC read
 roughly 100% while charging; the battery is sampled only after VDDH falls
 back to the cell voltage.
 
-### Note on charge completion
+## Breathing Effect
+
+`ZMK_STATUS_LED_BREATHING=y` (default) replaces the hard advertising blink and
+the solid power indication with a cosine brightness ramp
+(`ZMK_STATUS_LED_BREATH_PERIOD_MS`, default 2500 ms).
+
+This is written against the Zephyr LED driver API, so the same code drives
+either kind of node. To get a genuine smooth pulse the LED needs real
+brightness control — put it in a `pwm-leds` node:
+
+```dts
+&pwm0 {
+    status = "okay";
+    pinctrl-0 = <&pwm0_default>;
+    pinctrl-1 = <&pwm0_sleep>;
+    pinctrl-names = "default", "sleep";
+};
+
+&pinctrl {
+    pwm0_default: pwm0_default {
+        group1 { psels = <NRF_PSEL(PWM_OUT0, 1, 2)>; };
+    };
+    pwm0_sleep: pwm0_sleep {
+        group1 {
+            psels = <NRF_PSEL(PWM_OUT0, 1, 2)>;
+            low-power-enable;
+        };
+    };
+};
+
+/ {
+    status_leds {
+        compatible = "pwm-leds";
+        status_led: status_led {
+            pwms = <&pwm0 0 PWM_MSEC(20) PWM_POLARITY_NORMAL>;
+        };
+    };
+
+    status_led_device: status_led_device {
+        compatible = "zmk,status-led";
+        led = <&status_led>;
+    };
+};
+```
+
+With plain `gpio-leds` the brightness calls are quantised to on/off, so the
+breathing collapses into visible flickering. Either move the LED to
+`pwm-leds`, or set `CONFIG_ZMK_STATUS_LED_BREATHING=n` to keep hard blinks.
+
+PWM is safe to add alongside SPI peripherals on the nRF52840: PWM instances
+are not part of the shared-resource (PRS) table with SPIM0/SPIM1, so a
+trackball or display does not conflict.
+
+## Note on charge completion
 
 There is no charge-complete signal available to the firmware, so the LED
 cannot react to "fully charged". The indicator only distinguishes external

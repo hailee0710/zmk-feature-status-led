@@ -65,15 +65,37 @@ config ZMK_STATUS_LED_BATTERY_PAUSE_MS
     help
       Duration of pause between blinks in milliseconds for battery level indication.
 
+config ZMK_STATUS_LED_BREATHING
+    bool "Breathing effect instead of hard blinks"
+    depends on LED
+    default y
+    help
+      Drive the LED through the LED driver's brightness API and ramp it with
+      a cosine curve, so the "waiting for connection" and "external power"
+      indications look like a slow pulse rather than on/off blinking.
+
+      Needs an LED with brightness control to look smooth: put the status LED
+      in a pwm-leds node. With plain gpio-leds the driver still accepts
+      brightness calls, but quantises them, so the pulse turns into
+      flickering steps.
+
+config ZMK_STATUS_LED_BREATH_PERIOD_MS
+    int "Breathing cycle length in ms"
+    default 2500
+    depends on ZMK_STATUS_LED_BREATHING
+    help
+      Duration of one full breath (off to full and back). Lower values pulse
+      faster.
+
 config ZMK_STATUS_LED_USB_POWER
-    bool "Hold LED solid while USB power is present"
+    bool "Indicate external power on the LED"
     depends on HAS_HW_NRF_POWER
     select ZMK_LOW_PRIORITY_WORK_QUEUE
     default y
     help
       Read VBUS directly from the nRF POWER peripheral. While external power
-      is present the LED stays lit; when power is removed the LED runs a
-      battery-level blink sequence and then goes dark.
+      is present the LED shows the power indication; when power is removed it
+      goes dark, runs a battery-level blink sequence, then stays off.
 
       This reads the POWER->USBREGSTATUS register instead of the ZMK USB
       stack, so it also works on split peripherals where CONFIG_ZMK_USB is

@@ -38,14 +38,34 @@ LOG_MODULE_REGISTER(zmk_status_led, CONFIG_ZMK_LOG_LEVEL);
 static struct k_work_delayable status_led_timer;
 #endif
 
-// LED GPIO
+// The status LED is a child of a gpio-leds or pwm-leds node, so it is driven
+// through the LED driver API. That way the same code works whether the LED
+// is on/off only (gpio-leds) or has real brightness control (pwm-leds).
 #define LED_NODE DT_PHANDLE(DT_INST(0, zmk_status_led), led)
-static const struct gpio_dt_spec led_gpio = GPIO_DT_SPEC_GET(LED_NODE, gpios);
+static const struct device *const led_dev = DEVICE_DT_GET(DT_PARENT(LED_NODE));
+#define LED_INDEX DT_NODE_CHILD_IDX(LED_NODE)
+
 static bool led_state = false;
 
 // Current state tracking
 static bool is_showing_battery_level = false; // Flag to track battery level display
 static bool suspended = false;                // Track suspended state
+
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+// Cosine-shaped ramp: slow at both ends, smooth in the middle. Breathing on
+// the LED driver's 0-100% brightness makes this look like a slow pulse
+// instead of the hard on/off of a blink.
+static const uint8_t breath_table[] = {
+    0,  1,  4,  8,  15, 22, 31, 40, 50, 60, 69, 78, 85, 92, 96, 99,
+    100, 99, 96, 92, 85, 78, 69, 60, 50, 40, 31, 22, 15, 8,  4,  1,
+};
+#define BREATH_STEPS ARRAY_SIZE(breath_table)
+#define BREATH_STEP_MS (CONFIG_ZMK_STATUS_LED_BREATH_PERIOD_MS / BREATH_STEPS + 1)
+
+static struct k_work_delayable breath_work;
+static size_t breath_idx;
+static bool breathing = false;
+#endif // CONFIG_ZMK_STATUS_LED_BREATHING
 
 #if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
 // External power state, read straight from the nRF POWER peripheral.
@@ -62,39 +82,75 @@ static bool status_led_initialized = false;
 #endif
 
 // Counter variable to track blink state
+#if !defined(CONFIG_ZMK_STATUS_LED_BREATHING)
 static uint8_t blink_count = 0;
 static const uint8_t MAX_BLINKS = 2; // 2 blinks
+#endif
 #endif
 
 static int status_led_on(void) {
     int ret = -ENODEV;
-    if (device_is_ready(led_gpio.port)) {
-        ret = gpio_pin_set_dt(&led_gpio, 1);
+    if (device_is_ready(led_dev)) {
+        ret = led_on(led_dev, LED_INDEX);
         if (ret == 0) {
             led_state = true;
         } else {
             LOG_ERR("Failed to turn on LED: %d", ret);
         }
     } else {
-        LOG_ERR("GPIO device not ready");
+        LOG_ERR("LED device not ready");
     }
     return ret;
 }
 
 static int status_led_off(void) {
     int ret = -ENODEV;
-    if (device_is_ready(led_gpio.port)) {
-        ret = gpio_pin_set_dt(&led_gpio, 0);
+    if (device_is_ready(led_dev)) {
+        ret = led_off(led_dev, LED_INDEX);
         if (ret == 0) {
             led_state = false;
         } else {
             LOG_ERR("Failed to turn off LED: %d", ret);
         }
     } else {
-        LOG_ERR("GPIO device not ready");
+        LOG_ERR("LED device not ready");
     }
     return ret;
 }
+
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+static void breath_work_handler(struct k_work *work) {
+    if (!breathing || suspended) {
+        return;
+    }
+
+    uint8_t level = breath_table[breath_idx];
+    int ret = led_set_brightness(led_dev, LED_INDEX, level);
+    if (ret == 0) {
+        led_state = level > 0;
+    }
+
+    breath_idx = (breath_idx + 1) % BREATH_STEPS;
+    k_work_schedule(&breath_work, K_MSEC(BREATH_STEP_MS));
+}
+
+static void breath_start(void) {
+    if (breathing) {
+        return;
+    }
+
+    breathing = true;
+    breath_idx = 0;
+    k_work_schedule(&breath_work, K_NO_WAIT);
+}
+
+static void breath_stop(void) {
+    breathing = false;
+    k_work_cancel_delayable(&breath_work);
+}
+#endif // CONFIG_ZMK_STATUS_LED_BREATHING
+
+static void advertising_breath_work_handler(struct k_work *work);
 
 #if defined(CONFIG_BT)
 static void start_advertising_indicator(void) {
@@ -111,7 +167,9 @@ static void start_advertising_indicator(void) {
 #endif
 
     is_advertising = true;
+#if !defined(CONFIG_ZMK_STATUS_LED_BREATHING)
     blink_count = 0; // Reset counter
+#endif
     k_work_schedule(&status_led_timer, K_NO_WAIT);
 }
 #endif // CONFIG_BT
@@ -161,9 +219,13 @@ static void blink_battery_level(bool resume_advertising) {
 static void stop_advertising_indicator(void) {
     is_advertising = false;
     k_work_cancel_delayable(&status_led_timer);
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+    breath_stop();
+#endif
     status_led_off();
 }
 
+#if !defined(CONFIG_ZMK_STATUS_LED_BREATHING)
 static void status_led_work_handler(struct k_work *work) {
     // Don't run advertising blinks while showing battery level or when suspended
     if (is_showing_battery_level || suspended) {
@@ -237,6 +299,53 @@ static void status_led_work_handler(struct k_work *work) {
         blink_count = 0; // Reset counter when not in advertising mode
     }
 }
+#endif // !CONFIG_ZMK_STATUS_LED_BREATHING
+
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+// Advertising indication for boards with brightness control: a continuous
+// breathing ramp, while the timer above only polls the connection state.
+static void advertising_breath_work_handler(struct k_work *work) {
+    if (is_showing_battery_level || suspended) {
+        return;
+    }
+
+#if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
+    if (usb_powered) {
+        return;
+    }
+#endif
+
+    if (!is_advertising || !CONFIG_ZMK_STATUS_LED_ADVERTISING) {
+        breath_stop();
+        return;
+    }
+
+    if (!bt_is_ready()) {
+        breath_stop();
+        status_led_off();
+        k_work_schedule(&status_led_timer,
+                        K_MSEC(CONFIG_ZMK_STATUS_LED_ADVERTISING_INTERVAL_MS));
+        return;
+    }
+
+    bool actually_connected;
+#if !defined(CONFIG_ZMK_SPLIT) || defined(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+    actually_connected = zmk_ble_active_profile_is_connected();
+#else
+    actually_connected = zmk_split_bt_peripheral_is_connected();
+#endif
+
+    if (actually_connected && !is_connected) {
+        LOG_INF("Connection detected in work handler, stopping advertising indicator");
+        is_connected = true;
+        stop_advertising_indicator();
+        return;
+    }
+
+    breath_start();
+    k_work_schedule(&status_led_timer, K_MSEC(CONFIG_ZMK_STATUS_LED_ADVERTISING_INTERVAL_MS));
+}
+#endif // CONFIG_ZMK_STATUS_LED_BREATHING
 #endif // CONFIG_BT
 
 static void show_battery_level(void) {
@@ -272,17 +381,24 @@ static void usb_poll_work_handler(struct k_work *work) {
         usb_powered = present;
 
         if (present) {
-            LOG_INF("External power detected, holding LED on");
+            LOG_INF("External power detected, breathing LED");
             k_work_cancel_delayable(&usb_unplug_work);
 #if defined(CONFIG_BT)
             k_work_cancel_delayable(&status_led_timer);
             is_advertising = false;
             is_connected = false;
 #endif
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+            breath_start();
+#else
             status_led_on();
+#endif
         } else {
             // Cut the LED immediately so it is obviously off while the
             // battery indication waits for VDDH to settle.
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+            breath_stop();
+#endif
             status_led_off();
             k_work_schedule_for_queue(zmk_workqueue_lowprio_work_q(), &usb_unplug_work,
                                       K_MSEC(CONFIG_ZMK_STATUS_LED_USB_SETTLE_MS));
@@ -363,7 +479,11 @@ static void status_led_init_work_handler(struct k_work *work) {
     LOG_INF("Executing delayed status LED initialization");
 
 #if defined(CONFIG_BT)
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+    k_work_init_delayable(&status_led_timer, advertising_breath_work_handler);
+#else
     k_work_init_delayable(&status_led_timer, status_led_work_handler);
+#endif
 #if !defined(CONFIG_ZMK_SPLIT) || defined(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
     status_led_initialized = true;
 #endif
@@ -381,8 +501,12 @@ static void status_led_init_work_handler(struct k_work *work) {
     k_work_schedule(&usb_poll_work, K_MSEC(CONFIG_ZMK_STATUS_LED_USB_POLL_MS));
 
     if (usb_powered) {
-        LOG_INF("Booting on external power, holding LED on");
+        LOG_INF("Booting on external power, breathing LED");
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+        breath_start();
+#else
         status_led_on();
+#endif
         LOG_INF("Status LED initialization completed");
         return;
     }
@@ -421,11 +545,27 @@ static int activity_state_changed_listener(const zmk_event_t *eh) {
     case ZMK_ACTIVITY_SLEEP:
         LOG_INF("Status LED system entering sleep mode");
         suspended = true;
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+        breath_stop();
+#endif
         status_led_off();
         break;
     case ZMK_ACTIVITY_ACTIVE:
         LOG_INF("Status LED system resuming from sleep");
         suspended = false;
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+        // Re-arm whatever indication was interrupted by the sleep.
+        bool resume_breath = false;
+#if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
+        resume_breath = resume_breath || usb_powered;
+#endif
+#if defined(CONFIG_BT)
+        resume_breath = resume_breath || is_advertising;
+#endif
+        if (resume_breath) {
+            breath_start();
+        }
+#endif
         break;
     default:
         break;
@@ -446,19 +586,18 @@ static int status_led_init(void) {
         return -ENODEV;
     }
 
-    // Check if the LED GPIO device is ready
-    if (!device_is_ready(led_gpio.port)) {
-        LOG_ERR("LED GPIO device not ready");
+    // Check if the LED device is ready
+    if (!device_is_ready(led_dev)) {
+        LOG_ERR("LED device not ready");
         return -ENODEV;
     }
 
-    int ret = gpio_pin_configure_dt(&led_gpio, GPIO_OUTPUT_INACTIVE);
-    if (ret != 0) {
-        LOG_ERR("Failed to configure GPIO pin: %d", ret);
-        return ret;
-    }
+    led_off(led_dev, LED_INDEX);
+    LOG_INF("LED device %s ready, index %d", led_dev->name, LED_INDEX);
 
-    LOG_INF("GPIO LED configured successfully: port %s, pin %d", led_gpio.port->name, led_gpio.pin);
+#if defined(CONFIG_ZMK_STATUS_LED_BREATHING)
+    k_work_init_delayable(&breath_work, breath_work_handler);
+#endif
 
 #if defined(CONFIG_ZMK_STATUS_LED_USB_POWER)
     k_work_init_delayable(&usb_poll_work, usb_poll_work_handler);
